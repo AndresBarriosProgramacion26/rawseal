@@ -153,6 +153,8 @@ def single_instance(path: Path) -> IO[str]:
     The kernel automatically releases the lock when the returned file is closed or the
     holding process terminates, including after ``SIGKILL``. The lock path is opened without
     following a symlink and must be a regular file, so taking a lock never writes elsewhere.
+    The holder's pid is written and synced to disk; it is informational only (the ``flock`` is
+    the lock), and a file left by a crash may still be empty.
     """
     path = Path(path)
     ensure_directory(path.parent)
@@ -168,6 +170,7 @@ def single_instance(path: Path) -> IO[str]:
         fh.truncate()
         fh.write(f"{os.getpid()}\n")
         fh.flush()
+        full_fsync(fh.fileno())
     except BaseException:
         fh.close()
         raise

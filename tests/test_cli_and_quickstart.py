@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -375,3 +376,22 @@ def test_lock_file_is_reused_and_rewritten_with_the_current_pid(tmp_path: Path) 
     lock.write_text("999999\nstale\n", encoding="utf-8")
     with single_instance(lock):
         assert lock.read_text(encoding="utf-8") == f"{os.getpid()}\n"
+
+
+def test_lock_pid_is_synced_to_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pid written into a lock file is fsynced, not only flushed (#15)."""
+    import rawseal.fsutil as fsutil
+
+    synced: list[int] = []
+    real = fsutil.full_fsync
+
+    def recording_fsync(fd: int) -> None:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):  # directory syncs from ensure_directory are not counted
+            synced.append(st.st_size)
+        real(fd)
+
+    monkeypatch.setattr(fsutil, "full_fsync", recording_fsync)
+    lock = tmp_path / "raw" / SEALER_LOCK_NAME
+    with single_instance(lock):
+        assert synced == [len(f"{os.getpid()}\n")]
