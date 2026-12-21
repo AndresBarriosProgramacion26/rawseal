@@ -395,3 +395,26 @@ def test_lock_pid_is_synced_to_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     lock = tmp_path / "raw" / SEALER_LOCK_NAME
     with single_instance(lock):
         assert synced == [len(f"{os.getpid()}\n")]
+
+
+@pytest.mark.parametrize("level", [-131073, -999999, 23, 99])
+def test_seal_rejects_clamped_levels(level, tmp_path, capsys):
+    from rawseal.zst import seal_compressor
+
+    with pytest.raises(ValueError, match="level"):
+        seal_compressor(level)
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["seal", "--store", str(tmp_path), "--level", str(level)])
+    assert exc.value.code == 2
+    assert "-131072 to 22" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("level", [-131072, -1, 0, 3, 22])
+def test_seal_accepts_supported_levels(level, tmp_path):
+    from rawseal.zst import decompressor, seal_compressor
+
+    data = b"sample record"
+    compressed = seal_compressor(level, window_log=20).compress(data)
+    assert decompressor().decompress(compressed) == data
+    assert cli_main(["seal", "--store", str(tmp_path), "--level", str(level)]) == 0
