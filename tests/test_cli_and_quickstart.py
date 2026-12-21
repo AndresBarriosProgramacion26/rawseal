@@ -329,3 +329,49 @@ def test_tail_rejects_zero_poll_interval_before_opening_reader(
     monkeypatch.setattr("rawseal.cli.TailReader", unexpected_reader)
     assert cli_main(["tail", "--store", str(tmp_path), "--follow", "--poll-interval", "0"]) == 2
     assert capsys.readouterr() == ("", "error: --poll-interval must be positive\n")
+
+
+@pytest.mark.parametrize("dangling", [False, True], ids=["existing-target", "dangling"])
+def test_lock_path_symlink_is_refused_and_target_untouched(tmp_path: Path, dangling: bool) -> None:
+    """A symlinked lock path is never opened through: the target keeps its bytes (or stays absent)."""
+    (tmp_path / "raw").mkdir()
+    victim = tmp_path / "victim.txt"
+    if not dangling:
+        victim.write_text("keep me\n", encoding="utf-8")
+    lock = tmp_path / "raw" / SEALER_LOCK_NAME
+    lock.symlink_to(victim)
+    with pytest.raises(OSError, match="refusing to follow a symlink"):
+        single_instance(lock)
+    if dangling:
+        assert not victim.exists()
+    else:
+        assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert lock.is_symlink()
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_seal_refuses_a_symlinked_lock_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], json_output: bool,
+) -> None:
+    """``rawseal seal`` exits 1 with a clear error instead of writing its pid through the symlink."""
+    (tmp_path / "raw").mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n", encoding="utf-8")
+    (tmp_path / "raw" / SEALER_LOCK_NAME).symlink_to(victim)
+    args = ["seal", "--store", str(tmp_path)]
+    if json_output:
+        args.append("--json")
+    assert cli_main(args) == 1
+    captured = capsys.readouterr()
+    output = json.loads(captured.out)["errors"][0] if json_output else captured.err
+    assert "refusing to follow a symlink" in output
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+
+
+def test_lock_file_is_reused_and_rewritten_with_the_current_pid(tmp_path: Path) -> None:
+    """An existing regular lock file is still taken, and its old content is replaced by our pid."""
+    lock = tmp_path / "raw" / SEALER_LOCK_NAME
+    lock.parent.mkdir()
+    lock.write_text("999999\nstale\n", encoding="utf-8")
+    with single_instance(lock):
+        assert lock.read_text(encoding="utf-8") == f"{os.getpid()}\n"

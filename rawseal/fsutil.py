@@ -151,11 +151,13 @@ def single_instance(path: Path) -> IO[str]:
     """Acquire an exclusive non-blocking ``flock`` on ``path`` and return the open lock file.
 
     The kernel automatically releases the lock when the returned file is closed or the
-    holding process terminates, including after ``SIGKILL``.
+    holding process terminates, including after ``SIGKILL``. The lock path is opened without
+    following a symlink and must be a regular file, so taking a lock never writes elsewhere.
     """
     path = Path(path)
     ensure_directory(path.parent)
-    fh = open(path, "a+", encoding="utf-8")  # noqa: SIM115
+    fd, _ = open_regular(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0))
+    fh = os.fdopen(fd, "r+", encoding="utf-8")
     try:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:

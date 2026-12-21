@@ -101,7 +101,7 @@ def _cmd_seal(args: argparse.Namespace) -> int:
             streams=args.stream,
             max_record_bytes=args.max_record_bytes,
         )
-    except InstanceLocked as exc:
+    except (InstanceLocked, OSError) as exc:
         if args.json:
             print(
                 json.dumps(
