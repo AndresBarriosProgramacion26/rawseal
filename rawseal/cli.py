@@ -32,6 +32,8 @@ from .manifest import (
     build_manifest,
     load_manifest,
     manifest_days,
+    parse_anchors,
+    verify_anchors,
     verify_chain,
     verify_coverage,
     verify_files,
@@ -214,6 +216,19 @@ def _cmd_manifest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_anchors(source: str, store_dirs: tuple[Path, ...]) -> list[tuple[str, str]]:
+    """Read saved manifest digests from a file, or from standard input for ``-``."""
+    if source == "-":
+        return parse_anchors(sys.stdin.read())
+    path = Path(source).resolve()
+    if any(path.is_relative_to(directory.resolve()) for directory in store_dirs):
+        raise ValueError(
+            f"{source} is inside the store; whoever can change the store can change it too, "
+            "so keep it somewhere else"
+        )
+    return parse_anchors(path.read_text(encoding="utf-8"))
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     store, raw_dir, state_dir, manifest_dir = _store_dirs(args)
     if args.strict and args.chain_only:
@@ -246,6 +261,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                 validate_day(day)
         except ValueError as exc:
             print(f"error: --expect-low-volume: {exc}", file=sys.stderr)
+            return 2
+
+    anchors: list[tuple[str, str]] = []
+    if args.anchors is not None:
+        try:
+            anchors = _read_anchors(args.anchors, (store, raw_dir, state_dir, manifest_dir))
+        except (OSError, ValueError) as exc:
+            print(f"error: --anchors: {exc}", file=sys.stderr)
             return 2
 
     chain_problems: list[str] = []
@@ -293,7 +316,15 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             coverage_problems.append(f"state directory does not exist: {state_dir}")
         coverage_problems.extend(verify_state(raw_dir, state_dir))
 
-    all_problems = chain_problems + file_problems
+    anchor_problems = verify_anchors(manifest_dir, anchors)
+    anchored_through = max((day for day, _ in anchors), default=None)
+    if chain_problems or anchor_problems:
+        anchored_through = None
+    not_anchored = [
+        day for day in manifest_days(manifest_dir)
+        if anchored_through is not None and day > anchored_through
+    ]
+    all_problems = chain_problems + anchor_problems + file_problems
     checksums_ok = not all_problems
     complete = None if args.chain_only else bool(checked_days) and not coverage_problems
     result: dict[str, Any] = {
@@ -305,6 +336,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "chain_problems": chain_problems,
         "file_problems": file_problems,
     }
+    if anchors:
+        result["anchor_problems"] = anchor_problems
+        result["anchored_through"] = anchored_through
+        result["days_not_anchored"] = not_anchored
     if args.json:
         print(json.dumps(result, indent=2))
     else:
@@ -312,6 +347,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             f"checksums: {'ok' if checksums_ok else 'failed'} ({len(checked_days)} manifest day(s)); "
             f"completeness: {'not checked' if complete is None else 'complete' if complete else 'incomplete'}"
         )
+        if anchored_through is not None:
+            later = f"; {len(not_anchored)} later day(s) not covered" if not_anchored else ""
+            print(f"saved digests: match through {anchored_through}{later}")
+        elif anchors:
+            print("saved digests: failed" if anchor_problems else "saved digests: chain is broken")
         for prob in all_problems:
             print(f"error: {prob}", file=sys.stderr)
         for prob in coverage_problems:
@@ -655,6 +695,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-empty",
         action="store_true",
         help="Treat an existing manifest directory with 0 manifests as OK",
+    )
+    p_ver.add_argument(
+        "--anchors",
+        metavar="FILE",
+        help=(
+            "Also compare the manifests with digests saved outside the store: copies of the lines in "
+            "<manifest-dir>/YYYY-MM-DD.json.sha256 ('-' reads standard input). Without it, a store "
+            "that was rebuilt as a whole is not noticed"
+        ),
     )
     p_ver.add_argument("--strict", action="store_true", help="Require checksum integrity and completeness")
     p_ver.add_argument(

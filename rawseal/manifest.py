@@ -2,9 +2,10 @@
 
 ``manifests/{DAY}.json`` lists every sealed file for a UTC day (path, stream, key,
 hour, line count, first/last ``seq`` and ``t``, sizes, content and compressed SHA-256
-digests, compression settings) and carries the SHA-256 of the previous manifest so any
-later edit to an earlier day breaks the chain. ``{DAY}.json.sha256`` stores the
-manifest's own SHA-256 digest.
+digests, compression settings) and carries the SHA-256 of the previous manifest, so an
+edit to an earlier day breaks the chain unless every later manifest is rebuilt too.
+``{DAY}.json.sha256`` stores the manifest's own SHA-256 digest. A copy of it outside the
+store is what shows a rebuilt chain (``verify_anchors``).
 
 Completeness:
 * ``seq`` is contiguous within one writer run; jumps are permitted only immediately
@@ -22,6 +23,7 @@ import bisect
 import hashlib
 import heapq
 import json
+import re
 import statistics
 from array import array
 from collections.abc import Callable, Collection, Iterable, Iterator
@@ -759,6 +761,52 @@ def verify_chain(
         ):
             problems.append(f"{day}: chain link to {prev_day_seen} broken")
         prev_day_seen, prev_sha = day, sha
+    return problems
+
+
+_ANCHOR_LINE = re.compile(r"([0-9A-Fa-f]{64})[ \t]+\*?(?:.*/)?(\d{4}-\d{2}-\d{2})\.json", re.ASCII)
+
+
+def parse_anchors(text: str) -> list[tuple[str, str]]:
+    """Return ``(day, sha256)`` pairs from saved copies of ``manifests/{DAY}.json.sha256``.
+
+    One line per manifest, in the format of ``sha256sum``. Blank lines and lines that start
+    with ``#`` are left out. A day may occur more than once. Any other line, and a text
+    without a single digest, raises ``ValueError``, so a damaged copy never counts as a check.
+    """
+    anchors: list[tuple[str, str]] = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _ANCHOR_LINE.fullmatch(line)
+        if match is None or not is_valid_day(match[2]):
+            raise ValueError(f"line {number}: expected '<sha256>  YYYY-MM-DD.json'")
+        anchors.append((match[2], match[1].lower()))
+    if not anchors:
+        raise ValueError("no saved manifest digest found")
+    return anchors
+
+
+def verify_anchors(manifest_dir: Path, anchors: Iterable[tuple[str, str]]) -> list[str]:
+    """Compare manifests with digests that were saved outside the store.
+
+    ``verify_chain`` alone cannot notice a store that was rebuilt as a whole, because every
+    digest it compares lies in the store. A manifest that still has its saved digest fixes
+    itself and, when ``verify_chain`` reports nothing, every earlier day. Later days are not
+    covered. Returns a list of problem descriptions; empty means that every digest matches.
+    """
+    problems: list[str] = []
+    for day, expected in anchors:
+        try:
+            actual = manifest_sha256(manifest_dir, day)
+        except OSError as exc:
+            problems.append(f"{day}: cannot read manifest: {exc}")
+            continue
+        if actual is None:
+            problems.append(f"{day}: manifest is missing, but a digest was saved for it")
+        elif actual != expected.lower():
+            problems.append(f"{day}: manifest differs from the saved digest")
     return problems
 
 
