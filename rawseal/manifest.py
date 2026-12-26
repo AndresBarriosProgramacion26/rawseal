@@ -625,7 +625,7 @@ def _publish_manifest(
             expected = None if prev is None else {"day": prev[0], "sha256": sha256_file(prev[1])[0]}
             if expected != manifest["prev"]:
                 raise NotReady(f"manifest chain changed while scanning {day}; rerun the build")
-            inventory = _inventory_problems(raw_dir, day, manifest)
+            inventory = inventory_problems(raw_dir, day, manifest)
             if inventory or verify_entries(raw_dir.parent, manifest["files"], raw_dir=raw_dir):
                 raise NotReady(f"archive files changed or could not be verified for {day}; rerun the build")
             if path.exists():
@@ -708,7 +708,19 @@ def verify_chain(
     Unless ``allow_truncated_head=True``, reports a problem if the earliest manifest in
     ``manifest_dir`` references a missing earlier manifest in its ``prev`` field.
     """
+    return read_chain(manifest_dir, allow_truncated_head=allow_truncated_head)[0]
+
+
+def read_chain(
+    manifest_dir: Path, *, allow_truncated_head: bool = False
+) -> tuple[list[str], dict[str, str | None]]:
+    """Return the problems of ``verify_chain`` and the SHA-256 of each manifest it read.
+
+    A manifest that cannot be read has ``None``. Later steps compare with these digests, so that
+    a manifest that is replaced during a long check does not pass for the one that was checked.
+    """
     problems: list[str] = []
+    digests: dict[str, str | None] = {}
     prev_day_seen: str | None = None
     prev_sha: str | None = None
     for day in manifest_days(manifest_dir):
@@ -717,8 +729,9 @@ def verify_chain(
             data = path.read_bytes()
         except OSError as exc:
             problems.append(f"{day}: cannot read manifest: {exc}")
+            digests[day] = None
             continue
-        sha = hashlib.sha256(data).hexdigest()
+        sha = digests[day] = hashlib.sha256(data).hexdigest()
         side = path.with_name(path.name + ".sha256")
         if not side.exists():
             problems.append(f"{day}: manifest hash file missing")
@@ -761,7 +774,19 @@ def verify_chain(
         ):
             problems.append(f"{day}: chain link to {prev_day_seen} broken")
         prev_day_seen, prev_sha = day, sha
-    return problems
+    return problems, digests
+
+
+def load_checked_manifest(manifest_dir: Path, day: str, digest: str | None) -> dict[str, Any] | None:
+    """Load the manifest of ``day`` if it still has ``digest``, or return ``None``."""
+    try:
+        data = manifest_path(manifest_dir, day).read_bytes()
+        if digest is None or hashlib.sha256(data).hexdigest() != digest:
+            return None
+        manifest = json.loads(data)
+    except (OSError, ValueError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
 
 
 _ANCHOR_LINE = re.compile(r"([0-9A-Fa-f]{64})[ \t]+\*?(?:.*/)?(\d{4}-\d{2}-\d{2})\.json", re.ASCII)
@@ -793,18 +818,23 @@ def verify_anchors(manifest_dir: Path, anchors: Iterable[tuple[str, str]]) -> li
 
     ``verify_chain`` alone cannot notice a store that was rebuilt as a whole, because every
     digest it compares lies in the store. A manifest that still has its saved digest fixes
-    itself and, when ``verify_chain`` reports nothing, every earlier day. Later days are not
-    covered. Returns a list of problem descriptions; empty means that every digest matches.
+    itself and, when ``verify_chain`` reports nothing, every earlier manifest. Later ones are
+    not covered. This compares manifests only: ``verify_files`` and ``verify_coverage`` compare
+    the data files with them. Returns a list of problem descriptions; empty means that every
+    digest matches.
     """
+    return compare_anchors(read_chain(manifest_dir)[1], anchors)
+
+
+def compare_anchors(digests: dict[str, str | None], anchors: Iterable[tuple[str, str]]) -> list[str]:
+    """Compare saved digests with those that ``read_chain`` returned."""
     problems: list[str] = []
     for day, expected in anchors:
-        try:
-            actual = manifest_sha256(manifest_dir, day)
-        except OSError as exc:
-            problems.append(f"{day}: cannot read manifest: {exc}")
-            continue
-        if actual is None:
+        actual = digests.get(day)
+        if day not in digests:
             problems.append(f"{day}: manifest is missing, but a digest was saved for it")
+        elif actual is None:
+            problems.append(f"{day}: manifest cannot be compared with the saved digest")
         elif actual != expected.lower():
             problems.append(f"{day}: manifest differs from the saved digest")
     return problems
@@ -832,7 +862,7 @@ def _resolve_confined_entry(
     return candidate
 
 
-def _inventory_problems(raw_dir: Path, day: str, manifest: dict[str, Any]) -> list[str]:
+def inventory_problems(raw_dir: Path, day: str, manifest: dict[str, Any]) -> list[str]:
     entries = manifest.get("files")
     if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
         return [f"{day}: manifest file list is invalid"]
@@ -857,10 +887,21 @@ def _inventory_problems(raw_dir: Path, day: str, manifest: dict[str, Any]) -> li
     return problems
 
 
+def days_without_manifest(raw_dir: Path, manifest_days: Collection[str]) -> list[str]:
+    """Return the days that hold archive files but are not in ``manifest_days``."""
+    days = [day for day in days_present(raw_dir) if day not in manifest_days]
+    return sorted({fid.day for fid, _path, _state in list_files(raw_dir, days=days)}) if days else []
+
+
 def verify_coverage(raw_dir: Path, day: str, manifest: dict[str, Any]) -> list[str]:
     """Report completeness and archive inventory issues independently from checksum verification."""
     validate_day(day)
-    problems = _inventory_problems(Path(raw_dir), day, manifest)
+    return inventory_problems(Path(raw_dir), day, manifest) + record_problems(day, manifest)
+
+
+def record_problems(day: str, manifest: dict[str, Any]) -> list[str]:
+    """Report what the manifest itself says against the completeness of its day."""
+    problems: list[str] = []
     completeness = manifest.get("completeness")
     if not isinstance(completeness, dict) or completeness.get("complete") is not True:
         problems.append(f"{day}: manifest records incomplete data")

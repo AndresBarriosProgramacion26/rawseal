@@ -143,10 +143,14 @@ somebody changed a sealed file and built every manifest from that day on again: 
 chain. The fixed point is a digest (`manifests/{DAY}.json.sha256`) that is kept somewhere the recording
 account cannot write, for example in a commit on another host, a log or a timestamping service.
 `verify_anchors()` and `rawseal verify --anchors FILE` compare the manifests with such copies. Because each
-manifest holds the digest of the one before it, one matching digest fixes its day and all earlier days;
-`anchored_through` in the JSON result names the last one, and only when the chain itself has no problem.
-Later days are listed in `days_not_anchored` and are not an error, since the newest day is often not saved
-yet. A saved digest without its manifest is an error, so a removed day is found as well. Every saved line is
+manifest holds the digest of the one before it, one matching digest fixes its day and all earlier manifests.
+On those days a file that no manifest lists could be served in place of a sealed one, so `verify --anchors`
+reports it as an error, and so it does a day with files between two manifests that has none itself.
+`anchored_through` in the JSON result names the last covered day, and only when nothing of this fails.
+`days_not_anchored` lists the days with a manifest or files that are not covered: the later ones, and those
+from before the first manifest. They are not an error, since the newest day is often not saved
+yet. Every manifest is read once for the chain and the saved digests; when it is opened again for its file
+list, it must still have the same digest. A saved digest without its manifest is an error, so a removed day is found as well. Every saved line is
 compared, not only the newest: a job that kept just one digest and replaced it each day would save the
 digest of a rebuilt chain as the new fixed point. rawseal writes no copy itself: a place
 that the recording account can write to would give false confidence.

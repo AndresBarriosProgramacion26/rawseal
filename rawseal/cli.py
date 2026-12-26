@@ -30,12 +30,14 @@ from .manifest import (
     DEFAULT_RESTART_EVENT,
     NotReady,
     build_manifest,
-    load_manifest,
+    compare_anchors,
+    days_without_manifest,
+    inventory_problems,
+    load_checked_manifest,
     manifest_days,
     parse_anchors,
-    verify_anchors,
-    verify_chain,
-    verify_coverage,
+    read_chain,
+    record_problems,
     verify_files,
     verify_volume,
 )
@@ -226,7 +228,8 @@ def _read_anchors(source: str, store_dirs: tuple[Path, ...]) -> list[tuple[str, 
             f"{source} is inside the store; whoever can change the store can change it too, "
             "so keep it somewhere else"
         )
-    return parse_anchors(path.read_text(encoding="utf-8"))
+    # Open the name as given: a pipe such as /dev/fd/63 has no resolved path that can be opened.
+    return parse_anchors(Path(source).read_text(encoding="utf-8"))
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -275,27 +278,30 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     file_problems: list[str] = []
     coverage_problems: list[str] = []
     checked_days: list[str] = []
+    digests: dict[str, str | None] = {}
+    inventory: dict[str, list[str]] = {}
     raw_override = Path(args.raw_dir) if args.raw_dir else None
 
     if not manifest_dir.is_dir():
         chain_problems.append(f"manifest directory does not exist: {manifest_dir}")
     else:
         existing_days = manifest_days(manifest_dir)
-        chain_problems = verify_chain(manifest_dir)
+        chain_problems, digests = read_chain(manifest_dir)
         days = args.day if args.day else existing_days
         volume_cache: dict[str, dict[str, int] | None] = {}
         if not days and not args.allow_empty:
             chain_problems.append(f"no manifests found in {manifest_dir}")
         elif not args.chain_only:
             for day in days:
-                man = load_manifest(manifest_dir, day)
+                man = load_checked_manifest(manifest_dir, day, digests.get(day))
                 if man is None:
                     file_problems.append(f"{day}: manifest missing or unreadable")
                     coverage_problems.append(f"{day}: manifest missing or unreadable")
                     continue
                 checked_days.append(day)
                 file_problems.extend(verify_files(store, man, raw_dir=raw_override))
-                coverage_problems.extend(verify_coverage(raw_dir, day, man))
+                inventory[day] = inventory_problems(raw_dir, day, man)
+                coverage_problems.extend(inventory[day] + record_problems(day, man))
                 if args.min_volume_ratio is not None:
                     coverage_problems.extend(
                         verify_volume(
@@ -316,14 +322,35 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             coverage_problems.append(f"state directory does not exist: {state_dir}")
         coverage_problems.extend(verify_state(raw_dir, state_dir))
 
-    anchor_problems = verify_anchors(manifest_dir, anchors)
+    anchor_problems = compare_anchors(digests, anchors)
     anchored_through = max((day for day, _ in anchors), default=None)
+    not_anchored: list[str] = []
     if chain_problems or anchor_problems:
         anchored_through = None
-    not_anchored = [
-        day for day in manifest_days(manifest_dir)
-        if anchored_through is not None and day > anchored_through
-    ]
+    if anchored_through is not None:
+        not_anchored = [day for day in digests if day > anchored_through]
+        if not args.chain_only:
+            # A saved digest vouches for the files that its manifest lists. On the days it covers, any
+            # other file could be served in their place, so it is an error here, not a gap.
+            for day in sorted(digests):
+                if day > anchored_through:
+                    break
+                if day not in inventory:
+                    man = load_checked_manifest(manifest_dir, day, digests[day])
+                    inventory[day] = (
+                        [f"{day}: manifest missing or unreadable"]
+                        if man is None
+                        else inventory_problems(raw_dir, day, man)
+                    )
+                anchor_problems.extend(inventory[day])
+            for day in days_without_manifest(raw_dir, digests):
+                if min(digests) < day < anchored_through:
+                    anchor_problems.append(f"{day}: archive files but no manifest")
+                else:
+                    not_anchored.append(day)
+        not_anchored.sort()
+        if anchor_problems:
+            anchored_through, not_anchored = None, []
     all_problems = chain_problems + anchor_problems + file_problems
     checksums_ok = not all_problems
     complete = None if args.chain_only else bool(checked_days) and not coverage_problems
@@ -348,14 +375,15 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             f"completeness: {'not checked' if complete is None else 'complete' if complete else 'incomplete'}"
         )
         if anchored_through is not None:
-            later = f"; {len(not_anchored)} later day(s) not covered" if not_anchored else ""
-            print(f"saved digests: match through {anchored_through}{later}")
+            rest = f"; {len(not_anchored)} day(s) not covered" if not_anchored else ""
+            print(f"saved digests: match from {min(digests)} through {anchored_through}{rest}")
         elif anchors:
             print("saved digests: failed" if anchor_problems else "saved digests: chain is broken")
         for prob in all_problems:
             print(f"error: {prob}", file=sys.stderr)
         for prob in coverage_problems:
-            print(f"incomplete: {prob}", file=sys.stderr)
+            if prob not in anchor_problems:
+                print(f"incomplete: {prob}", file=sys.stderr)
     return 0 if result["ok"] else 1
 
 
