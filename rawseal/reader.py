@@ -18,7 +18,7 @@ import os
 from collections import deque
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NoReturn
 
 from .fsutil import read_json_dict
 from .paths import (
@@ -35,8 +35,10 @@ from .paths import (
 )
 from .record import (
     DEFAULT_MAX_RECORD_BYTES,
+    DamagedFile,
     DamagedRecord,
     RawEvent,
+    RecordTooLong,
     decode,
     seq_t,
     split_record_chunk,
@@ -44,7 +46,7 @@ from .record import (
 )
 from .timeutil import day_str, hour_str, is_valid_day
 from .writer import MARKER_NAME, check_marker, read_marker
-from .zst import decompressor
+from .zst import SealedReader
 
 _CHUNK = 1 << 20
 _DEFAULT_FILL_BYTES = 4 << 20
@@ -69,16 +71,14 @@ def _iter_numbered_lines(
     path = Path(path)
     with open(path, "rb") as fh:
         if state == SEALED:
-            with decompressor().stream_reader(fh, read_across_frames=True, closefd=False) as reader:
-                chunks = _iter_chunks(
-                    reader, path, max_record_bytes, require_newline=True, keep_blank=True
-                )
-                yield from _numbered(chunks, include_blank=include_blank)
+            chunks = _iter_chunks(
+                SealedReader(fh, path), path, max_record_bytes, require_newline=True, keep_blank=True
+            )
         else:
             chunks = _iter_chunks(
                 fh, path, max_record_bytes, require_newline=state == CLOSED, keep_blank=True
             )
-            yield from _numbered(chunks, include_blank=include_blank)
+        yield from _numbered(chunks, include_blank=include_blank)
 
 
 def _numbered(lines: Iterator[bytes], *, include_blank: bool = False) -> Iterator[tuple[int, bytes]]:
@@ -88,14 +88,26 @@ def _numbered(lines: Iterator[bytes], *, include_blank: bool = False) -> Iterato
 
 
 def _iter_chunks(
-    fh: BinaryIO, path: Path, limit: int, *, require_newline: bool, keep_blank: bool = False,
+    fh: BinaryIO | SealedReader, path: Path, limit: int, *, require_newline: bool, keep_blank: bool = False,
 ) -> Iterator[bytes]:
     rest = b""
     while chunk := fh.read(_CHUNK):
         lines, rest = split_record_chunk(rest, chunk, limit, path)
         yield from lines if keep_blank else (line for line in lines if line)
     if rest and require_newline:
-        raise ValueError(f"{path}: file does not end with a newline")
+        raise DamagedFile(f"{path}: file does not end with a newline")
+
+
+def _decode_record(
+    line: bytes, *, stream: str, key: str, path: Path, line_number: int,
+) -> RawEvent:
+    """Decode one complete line, naming the file and physical line on failure."""
+    try:
+        return decode(line, stream=stream, key=key)
+    except json.JSONDecodeError:
+        raise DamagedRecord(path, line_number, "not valid JSON") from None
+    except ValueError as exc:
+        raise DamagedRecord(path, line_number, str(exc)) from exc
 
 
 def iter_file(
@@ -114,13 +126,13 @@ def iter_file(
             lines = _iter_numbered_lines(candidate, state, max_record_bytes=max_record_bytes)
             for line_number, line in lines:
                 emitted = True
-                try:
-                    event = decode(line, stream=fid.stream, key=fid.key)
-                except json.JSONDecodeError:
-                    raise DamagedRecord(candidate, line_number, "not valid JSON") from None
-                except ValueError as exc:
-                    raise DamagedRecord(candidate, line_number, str(exc)) from exc
-                yield event
+                yield _decode_record(
+                    line,
+                    stream=fid.stream,
+                    key=fid.key,
+                    path=candidate,
+                    line_number=line_number,
+                )
             return
         except FileNotFoundError as exc:
             if emitted:
@@ -243,10 +255,19 @@ class _TailFile:
         self.seal_meta = fid.seal_meta_path(raw_dir)
         self.fd: int | None = None
         self._zst_fh: BinaryIO | None = None
-        self._zst_reader: Any = None
+        self._zst_reader: SealedReader | None = None
         self.state: str | None = None
+        self.path: Path | None = None
         self.offset = 0
+        self.line_number = 0
         self.rest = b""
+        # A sealed stream cannot be read again, so its lines wait here until they decode,
+        # and an error that no later read would find again is remembered: both raise on
+        # every later fill.
+        self._lines: deque[bytes] = deque()
+        self._too_long: str | None = None
+        self._bad_end: str | None = None
+        self.error: Exception | None = None  # met by a fill and not reported yet
         self.events: deque[RawEvent] = deque()
         self.finished = False
 
@@ -254,44 +275,105 @@ class _TailFile:
         for path, state in ((self.part, PART), (self.closed, CLOSED), (self.sealed, SEALED)):
             try:
                 if state == SEALED:
-                    fh = open(path, "rb")  # noqa: SIM115
-                    try:
-                        reader = decompressor().stream_reader(fh, read_across_frames=True)
-                    except BaseException:
-                        fh.close()
-                        raise
-                    self._zst_fh = fh
-                    self._zst_reader = reader
+                    self._zst_fh = open(path, "rb")  # noqa: SIM115
+                    self._zst_reader = SealedReader(self._zst_fh, path)
                     self.state = SEALED
+                    self.path = path
                     return True
                 self.fd = os.open(path, os.O_RDONLY)
                 self.state = state
+                self.path = path
                 return True
             except FileNotFoundError:
                 continue
         return False
 
+    def _reopen_sealed(self) -> None:
+        """Open the sealed file again after a failed read and skip the content already taken."""
+        path = self._current_path()
+        self._zst_fh = open(path, "rb")  # noqa: SIM115
+        reader = SealedReader(self._zst_fh, path)
+        left = self.offset
+        try:
+            while left:
+                chunk = reader.read(min(left, _CHUNK))
+                if not chunk:
+                    raise DamagedFile(f"{path}: the file is shorter than before")
+                left -= len(chunk)
+        except BaseException:
+            self.close()
+            raise
+        self._zst_reader = reader
+
+    def _current_path(self) -> Path:
+        assert self.path is not None
+        return self.path
+
+    def _refuse_end(self, message: str) -> NoReturn:
+        """Close the file, whose end is damaged, and raise ``DamagedFile`` now and on every later fill."""
+        self._bad_end = message
+        self.close()
+        raise DamagedFile(message)
+
     def _take_lines(self, data: bytes) -> None:
-        lines, self.rest = split_record_chunk(self.rest, data, self.max_record_bytes, self.fid)
-        for line in lines:
+        """Split one chunk of a sealed file into lines and decode them."""
+        path = self._current_path()
+        try:
+            lines, self.rest = split_record_chunk(self.rest, data, self.max_record_bytes, path)
+        except RecordTooLong as exc:
+            self._too_long = str(exc)
+            raise
+        self._lines.extend(lines)
+        self._decode_lines()
+
+    def _decode_lines(self) -> None:
+        """Decode waiting sealed lines; a damaged one stays first and raises again next time."""
+        path = self._current_path()
+        while self._lines:
+            line = self._lines[0]
+            line_number = self.line_number + 1
             if line:
-                self.events.append(decode(line, stream=self.fid.stream, key=self.fid.key))
+                self.events.append(
+                    _decode_record(
+                        line,
+                        stream=self.fid.stream,
+                        key=self.fid.key,
+                        path=path,
+                        line_number=line_number,
+                    )
+                )
+            self._lines.popleft()
+            self.line_number = line_number
 
     def close(self) -> None:
         """Close any open file descriptor or zstd streaming reader."""
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
-        if self._zst_reader is not None:
-            try:
-                self._zst_reader.close()
-            finally:
-                self._zst_reader = None
+        self._zst_reader = None
         if self._zst_fh is not None:
             try:
                 self._zst_fh.close()
             finally:
                 self._zst_fh = None
+
+    def refill(
+        self, max_bytes: int, horizon: int, file_ends: dict[str, Any] | None,
+    ) -> Exception | None:
+        """Fill ``events``; return an error only once no good event before it is left.
+
+        The error stays until the caller has reported it and sets ``error`` to ``None``.
+        """
+        if self.error is None:
+            try:
+                self.fill(max_bytes, horizon, file_ends)
+            except Exception as exc:
+                self.error = exc
+                if self.state == SEALED and isinstance(exc, OSError):
+                    # Not damage: the disk or the network may answer again. The zstd stream
+                    # cannot go on after it, so the next fill opens the file again.
+                    self.close()
+        return None if self.events else self.error
 
     def fill(
         self, max_bytes: int, horizon: int, file_ends: dict[str, Any] | None,
@@ -299,6 +381,8 @@ class _TailFile:
         """Read up to ``max_bytes`` (or until at least one complete line is decoded) into ``events``."""
         if self.finished:
             return
+        if self._bad_end is not None:
+            raise DamagedFile(self._bad_end)
         # Recovery can unlink and recreate a part that never contained a durable line.
         if self.state == PART and self.offset == 0:
             self.close()
@@ -306,6 +390,7 @@ class _TailFile:
         if self.state is None and not self._open():
             self.finished = True
             return
+        path = self._current_path()
 
         end = None
         if file_ends is not None:
@@ -314,6 +399,11 @@ class _TailFile:
                 end = value
 
         if self.state == SEALED:
+            if self._too_long is not None:
+                raise RecordTooLong(self._too_long)
+            self._decode_lines()
+            if self._zst_reader is None:
+                self._reopen_sealed()
             budget = max_bytes
             while self._zst_reader is not None and (budget > 0 or not self.events):
                 step = min(_CHUNK, budget) if budget > 0 else _CHUNK
@@ -324,15 +414,14 @@ class _TailFile:
                         # marker. Only probe EOF once the entire frame is durable.
                         if read_json_dict(self.seal_meta).get("content_bytes") == self.offset:
                             if self.rest or self._zst_reader.read(1):
-                                raise ValueError(f"{self.fid}: sealed file disagrees with its metadata")
+                                self._refuse_end(f"{path}: sealed file disagrees with its metadata")
                             self.finished = True
                             self.close()
                         break
                 chunk = self._zst_reader.read(step)
                 if not chunk:
                     if self.rest:
-                        self.close()
-                        raise ValueError(f"{self.fid}: sealed file does not end with a newline")
+                        self._refuse_end(f"{path}: file does not end with a newline")
                     self.finished = True
                     self.close()
                     break
@@ -356,19 +445,35 @@ class _TailFile:
                 break
             cursor += len(data)
             budget -= len(data)
-            lines, pending = split_record_chunk(pending, data, self.max_record_bytes, self.fid)
+            lines, pending = split_record_chunk(pending, data, self.max_record_bytes, path)
             for line in lines:
+                line_number = self.line_number + 1
                 if line:
                     # Legacy markers lack byte bounds. Probe the sequence without
                     # advancing the committed position or buffering the event.
-                    if end is None and seq_t(line)[0] > horizon:
-                        return
-                    self.events.append(decode(line, stream=self.fid.stream, key=self.fid.key))
+                    if end is None:
+                        try:
+                            first_seq = seq_t(line)[0]
+                        except json.JSONDecodeError:
+                            raise DamagedRecord(path, line_number, "not valid JSON") from None
+                        except ValueError as exc:
+                            raise DamagedRecord(path, line_number, str(exc)) from exc
+                        if first_seq > horizon:
+                            return
+                    self.events.append(
+                        _decode_record(
+                            line,
+                            stream=self.fid.stream,
+                            key=self.fid.key,
+                            path=path,
+                            line_number=line_number,
+                        )
+                    )
                 self.offset += len(line) + 1
+                self.line_number = line_number
         if is_closed and cursor >= size:
             if pending:
-                self.close()
-                raise ValueError(f"{self.fid}: closed file does not end with a newline")
+                self._refuse_end(f"{path}: file does not end with a newline")
             if self.state == CLOSED or self.offset:
                 self.finished = True
                 self.close()
@@ -418,6 +523,7 @@ class TailReader:
         self.cur_hour = (day_str(self.start_ms), hour_str(self.start_ms))
         self._files: dict[RawFileId, _TailFile] = {}
         self._done: set[RawFileId] = set()
+        self._error: Exception | None = None
         self.last_seq: int | None = None
         self.last_t: int | None = None
         self.horizon: int | None = None
@@ -472,7 +578,16 @@ class TailReader:
                         self._files[fid] = _TailFile(self.raw_dir, fid, self.max_record_bytes)
 
     def poll(self, max_events: int = 100_000) -> list[RawEvent]:
-        """Return up to ``max_events`` newly durable events in global ``seq`` order."""
+        """Return up to ``max_events`` newly durable events in global ``seq`` order.
+
+        A damaged record raises ``DamagedRecord``, a record over the size limit
+        ``RecordTooLong`` and a file with a damaged end ``DamagedFile``, on every call from
+        then on, in closed and sealed files alike. The events before it are returned first:
+        those of earlier hours, and those of its own hour up to the last good one of its file.
+        """
+        if self._error is not None:
+            error, self._error = self._error, None
+            raise error
         marker = read_marker(self.marker_path)  # read horizon BEFORE scanning files
         horizon = marker.get("seq")
         if isinstance(horizon, bool) or not isinstance(horizon, int):
@@ -490,17 +605,25 @@ class TailReader:
             file_ends = None
         self._discover(horizon_t)
         heap: list[tuple[int, int, RawFileId]] = []
+        # The first error in a file that has no good event left. Its hour is where the
+        # reader stops: where in that hour the unreadable record belongs is not known.
+        blocked: RawFileId | None = None
         for idx, (fid, tf) in enumerate(sorted(self._files.items())):
             if file_ends is not None and fid.hour_key > horizon_hour:
                 continue
             if not tf.events:
-                tf.fill(self.fill_bytes, horizon, file_ends if fid.hour_key == horizon_hour else None)
+                error = tf.refill(
+                    self.fill_bytes, horizon, file_ends if fid.hour_key == horizon_hour else None,
+                )
+                if error is not None:
+                    blocked = fid
+                    break  # files are sorted by hour
             if tf.events:
                 heapq.heappush(heap, (tf.events[0].seq, idx, fid))
         out: list[RawEvent] = []
         while heap and len(out) < max_events:
             seq_val, idx, fid = heap[0]
-            if seq_val > self.horizon:
+            if seq_val > self.horizon or (blocked is not None and fid.hour_key >= blocked.hour_key):
                 break
             heapq.heappop(heap)
             tf = self._files[fid]
@@ -508,9 +631,22 @@ class TailReader:
             if ev.t >= self.start_ms:
                 out.append(ev)
             if not tf.events:
-                tf.fill(self.fill_bytes, horizon, file_ends if fid.hour_key == horizon_hour else None)
+                error = tf.refill(
+                    self.fill_bytes, horizon, file_ends if fid.hour_key == horizon_hour else None,
+                )
+                if error is not None:
+                    blocked = fid
+                    break
             if tf.events:
                 heapq.heappush(heap, (tf.events[0].seq, idx, fid))
+        if blocked is not None and len(out) < max_events:
+            tf = self._files[blocked]
+            error, tf.error = tf.error, None
+            assert error is not None
+            if not out:
+                raise error
+            # Return the events before the damage; the error comes with the next call.
+            self._error = error
         for fid, tf in list(self._files.items()):
             if tf.finished and not tf.events:
                 if tf.state is not None:

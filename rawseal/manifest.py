@@ -8,7 +8,8 @@ manifest's own SHA-256 digest.
 
 Completeness:
 * ``seq`` is contiguous within one writer run; jumps are permitted only immediately
-  before a restart event (unused numbers from a previous reserved sequence block).
+  before a restart event and inside the ranges that a restarted writer recorded (unused
+  numbers from a previous reserved sequence block).
 * Receive time ``t`` must never decrease along ``seq``.
 * Streams are discovered dynamically from the archive directory tree (or restricted via
   ``streams``). Callers may optionally pass ``required_streams`` to require at least one
@@ -41,11 +42,19 @@ from .paths import (
     finalized_day_path,
     list_files,
     read_crash_gaps,
+    read_restart_skips,
     validate_stream,
 )
-from .record import DEFAULT_MAX_RECORD_BYTES, parse_record_line, split_record_chunk, validate_record_limit
+from .record import (
+    DEFAULT_MAX_RECORD_BYTES,
+    DamagedFile,
+    RecordTooLong,
+    parse_record_line,
+    split_record_chunk,
+    validate_record_limit,
+)
 from .timeutil import DAY_MS, Clock, day_start_ms, is_valid_day, validate_day
-from .zst import decompressor
+from .zst import SealedReader
 
 MANIFEST_VERSION = 1
 DEFAULT_RESTART_EVENT = "writer_start"
@@ -148,7 +157,7 @@ def _scan(
     line_num = 0
     try:
         with open(path, "rb") as fh:
-            reader = decompressor().stream_reader(fh, read_across_frames=True)
+            reader = SealedReader(fh, path)
             while True:
                 chunk = reader.read(_SCAN_CHUNK)
                 if not chunk:
@@ -174,6 +183,8 @@ def _scan(
                     yield seq_val, t_val, fid, restart_fn(fid, line, obj)
             if rest:
                 problems.append(f"{fid.rel_sealed()}: sealed file does not end with a newline")
+    except (DamagedFile, RecordTooLong) as exc:
+        problems.append(str(exc))
     except Exception as exc:
         problems.append(f"{fid.rel_sealed()}: decompression failed: {type(exc).__name__}: {exc}")
     finally:
@@ -184,23 +195,23 @@ def _scan(
 def _split_gap(
     first: int,
     last: int,
-    crash_ranges: list[list[int]],
-    crash_skips: list[list[int]],
-    missing: list[list[int]],
+    ranges: list[list[int]],
+    inside: list[list[int]],
+    outside: list[list[int]],
 ) -> None:
-    """Split ``[first, last]``: parts inside recorded crash ranges go to ``crash_skips``."""
+    """Split ``[first, last]``: parts within the recorded ``ranges`` go to ``inside``."""
     pos = first
-    for lo, hi in crash_ranges:
+    for lo, hi in ranges:
         if hi < pos or lo > last:
             continue
         if lo > pos:
-            missing.append([pos, lo - 1])
-        crash_skips.append([max(pos, lo), min(hi, last)])
+            outside.append([pos, lo - 1])
+        inside.append([max(pos, lo), min(hi, last)])
         pos = min(hi, last) + 1
         if pos > last:
             return
     if pos <= last:
-        missing.append([pos, last])
+        outside.append([pos, last])
 
 
 def build_manifest(
@@ -305,20 +316,45 @@ def build_manifest(
             pman = json.loads(pdata)
         except (OSError, ValueError) as exc:
             problems.append(f"{prev[0]}: previous manifest is unreadable or invalid JSON: {exc}")
-        if pman is not None:
+        else:
             if not isinstance(pman, dict):
                 problems.append(f"{prev[0]}: previous manifest JSON must be an object")
             else:
-                # Continue from the newest earlier manifest, even when days lie between
-                # them (a day with no data has no manifest).
-                totals = pman.get("totals")
-                if isinstance(totals, dict):
-                    ps = totals.get("last_seq")
+                # Continue from the newest earlier manifest that actually has a
+                # sequence. An empty day writes a manifest with last_seq=null;
+                # stopping there would hide events lost before this day's first
+                # surviving event. Walk back further until a real last_seq is
+                # found. The `prev` chain link still points at the adjacent day.
+                # Load older manifests lazily, only while no sequence has been
+                # found. Filling a list up front opened every older manifest on
+                # every build, even when the previous day already had a last_seq.
+                older_days = iter([d for d in reversed(manifest_days(manifest_dir)) if d < prev[0]])
+                looked_at: str | None = prev[0]
+                candidate: dict[str, Any] | None = pman
+                while looked_at is not None:
+                    totals = candidate.get("totals") if candidate is not None else None
+                    ps = totals.get("last_seq", "missing") if isinstance(totals, dict) else "missing"
+                    # Every version writes a number here, or null for a day without events.
+                    if ps is not None and (not isinstance(ps, int) or isinstance(ps, bool)):
+                        # Stop here: seen from a still older day, the events of this
+                        # day would look missing although they are in the archive.
+                        problems.append(
+                            f"{looked_at}: earlier manifest is damaged and its last sequence number "
+                            "is unknown, so events lost after that day cannot be ruled out"
+                        )
+                        break
+                    prev_seq = ps
                     pt = totals.get("last_t")
-                    if isinstance(ps, int) and not isinstance(ps, bool):
-                        prev_seq = ps
                     if isinstance(pt, int) and not isinstance(pt, bool):
                         prev_t = pt
+                    if prev_seq is not None:
+                        break
+                    looked_at = next(older_days, None)
+                    if looked_at is not None:
+                        try:
+                            candidate = load_manifest(manifest_dir, looked_at)
+                        except OSError:
+                            candidate = None
 
     # Days between the previous manifest and this one that hold archive files but have no
     # manifest of their own. Publishing this day would leave them outside the chain for good.
@@ -338,10 +374,12 @@ def build_manifest(
     duplicates = 0
     out_of_order = 0
     t_backwards = 0
+    outside_day: dict[RawFileId, tuple[int, int, int]] = {}
     missing: list[list[int]] = []
     restart_skips: list[list[int]] = []
     crash_skips: list[list[int]] = []
     crash_ranges = read_crash_gaps(raw_dir)
+    restart_ranges = read_restart_skips(raw_dir)
     restarts: list[int] = []
     downtime: list[dict[str, int]] = []
     first_seq: int | None = None
@@ -366,7 +404,8 @@ def build_manifest(
             if 0 <= idx < 86400:
                 sec[idx] += 1
             else:
-                problems.append(f"{fid.rel_sealed()}: seq {seq_val} has t outside {day}")
+                count, first_outside, _ = outside_day.get(fid, (0, seq_val, seq_val))
+                outside_day[fid] = (count + 1, first_outside, seq_val)
             if restart_flag:
                 restarts.append(seq_val)
                 if prev_t is not None and t_val > prev_t:
@@ -382,7 +421,10 @@ def build_manifest(
                     if restart_flag:
                         restart_skips.append([prev_seq + 1, seq_val - 1])
                     else:
-                        _split_gap(prev_seq + 1, seq_val - 1, crash_ranges, crash_skips, missing)
+                        unexplained: list[list[int]] = []
+                        _split_gap(prev_seq + 1, seq_val - 1, crash_ranges, crash_skips, unexplained)
+                        for lo, hi in unexplained:
+                            _split_gap(lo, hi, restart_ranges, restart_skips, missing)
             if prev_t is not None and t_val < prev_t:
                 t_backwards += 1
             if first_seq is None:
@@ -390,6 +432,13 @@ def build_manifest(
             prev_seq = max(seq_val, prev_seq if prev_seq is not None else seq_val)
             prev_t = max(t_val, prev_t if prev_t is not None else t_val)
             last_seq, last_t = prev_seq, prev_t
+
+    # One line per file: a bad clock can put thousands of events outside the day.
+    for fid, (count, first_outside, last_outside) in outside_day.items():
+        problems.append(
+            f"{fid.rel_sealed()}: {count} event(s) have t outside {day} "
+            f"(seq {first_outside} to {last_outside})"
+        )
 
     entries: list[dict[str, Any]] = []
     per_stream: dict[str, dict[str, Any]] = {}
@@ -557,6 +606,9 @@ def _publish_manifest(
 ) -> dict[str, Any]:
     # Serialize the manifest chain and exclude new hour files for the day being published.
     with single_instance(manifest_dir / ".manifest.lock"):
+        # Leftovers from a publish that crashed before its rename; the lock rules out a live writer.
+        for stale in manifest_dir.glob("*.json*.tmp"):
+            stale.unlink(missing_ok=True)
         if provisional:
             # A provisional manifest is a snapshot of a day that may still be growing, so a
             # new build replaces the previous snapshot and its digest.

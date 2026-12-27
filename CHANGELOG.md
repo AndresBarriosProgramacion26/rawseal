@@ -2,7 +2,41 @@
 
 ## Unreleased
 
-- CI pins every GitHub Action to a commit, checks out without saved credentials, lints the workflows with zizmor and reports test coverage.
+## 0.6.0 (2026-12-24)
+
+Damage that earlier versions passed over in silence is now reported, and starting a writer on a long history is fast. The archive format and the keys of `verify --json` are the same as in 0.5.0. Four things can behave differently after the upgrade:
+
+- **`rawseal verify --strict` can end with exit code 1 on a store that passed before**, because it now also compares the files in `state/` with the archive. `verify --json` lists what it finds there in `coverage_problems` and sets `complete` to false. If you verify a copy with `--raw-dir`, name the state directory that belongs to it with `--state-dir`.
+- `rawseal cat`, `rawseal tail` and `iter_events` stop with an error at a sealed file that is cut off, and `rawseal seal --adopt-orphans` refuses it. Before, its last records were missing without a word.
+- A `TailReader` that has met a damaged record in a sealed file raises that error again on every later `poll()`. Before, it went on after the damage and left out good records around it. To read past the damage, repair or move the file and create a new reader.
+- A new day is now also reported as incomplete when the damaged manifest is older than the previous one, or is still valid JSON. A line names the damaged day.
+
+What is new:
+
+- A sealed file that is cut off, for example by a copy that broke off, is reported as damaged by every command and reader that opens it. `rawseal seal` does not open files that are already sealed, so run `rawseal verify` after you copy a store.
+- `TailReader` and `rawseal tail` return every good record before a damaged one, then raise the error, in closed and in sealed files alike. A failed read of the disk is raised once, and the next `poll()` goes on where it stopped.
+- `rawseal verify` reports damaged state files, confirmed records that are missing from the archive, and state files that are older than the archive, for example after a restored backup. A `flushed.json` from earlier in the hour that is still open cannot be told from a crash and is not reported: after restoring `state/` alone, move `flushed.json` away before you start a writer.
+- Starting a writer, a sealing pass with nothing to do and the sealer's status no longer take longer with every day of history: 0.1 seconds instead of 6 to 8 on a store with 172,800 files.
+- Very long lines are read faster: a line of 16 MiB takes about a tenth of the time.
+- A manifest of a day without events no longer hides events that were lost at the start of the next day. Before, such a day was certified as complete ([#82](https://github.com/javadzareei/rawseal/issues/82), by [@feige7007](https://github.com/feige7007)).
+- The README shows a recording of the quick start.
+
+## 0.5.0 (2026-12-23)
+
+The new command `rawseal check` finds missing data in recordings that any program wrote, without a rawseal store. The archive format is the same as in 0.4.0. Nothing has to be changed when you upgrade, unless your Python code catches `json.JSONDecodeError` from `TailReader`: catch `DamagedRecord` or `ValueError` instead.
+
+- New command `rawseal check` finds gaps, damage and thin files in JSON Lines files of any recorder (plain, gzip or Zstandard), without a rawseal store.
+- `rawseal tail` now reports a damaged record as one `error:` line with the file and the line number, as `rawseal cat` already did. Both also report a missing final newline that way, and exit 1 without a traceback. In Python, `TailReader` raises `DamagedRecord` for a damaged record instead of `json.JSONDecodeError`, and the new `DamagedFile` stands for a file that ends without a newline or disagrees with its `seal.json`. Both are `ValueError`s. Thanks to @mdabydeen.
+- After a crash while an hour was being closed, the leftover name of an hour that was sealed in the meantime is removed instead of being renamed to `.orphan`.
+- Temp files left by a crashed manifest write are removed at the next publish. Thanks to @mdabydeen.
+- A manifest reports a record over the size limit as such, not as a decompression error. Thanks to @LetMeSleep8h.
+
+## 0.4.0 (2026-12-22)
+
+Restarts after a crash or a power cut are safer, and daily manifests show gaps they used to hide. After a crash in the middle of a flush, lines that no flush confirmed are now cut by default; pass `unflushed="keep"` to keep them.
+
+- Added `RawWriter(unflushed="trim" | "keep")`. After a crash in the middle of a flush, lines past `state/flushed.json` are cut by default, so the day stays complete. With `"keep"` they stay and daily manifests report the holes as `crash_skips`.
+- After a power cut, `RawWriter` cuts unreadable bytes past the last confirmed flush instead of refusing to start, and reports them in `recovery.files[].damaged_bytes`. Damage to a confirmed line raises `DamagedRecord` with the file and line.
 - The sealer now hashes the compressed file through the same handle that wrote and verified it, and checks that the renamed file is still that file before it writes `seal.json` and before it removes the closed copy, instead of reading the path again after the rename.
 - `rawseal seal --adopt-orphans` (`seal_pending(adopt_orphans=True)`) deals with leftovers that were reported on every pass: a sealed file whose `seal.json` is gone gets a new `seal.json` computed from the sealed file (marked `"adopted": true`, because no closed copy is left to compare it with), and a `seal.json` whose sealed file and closed copy are both gone is renamed to `HH.seal.json.lost` so the day can be published. Without the flag, the errors now say what happened and what to do.
 - A provisional manifest can be built again on a live day. Each build replaces the earlier snapshot and its digest. Before, a second build failed once any new event had arrived.
@@ -10,6 +44,9 @@
 - Manifests report recorder downtime: `completeness.downtime` lists, for each writer start, the time from the last event before it to the start itself, and `completeness.downtime_ms` adds them up. A restart still counts as complete, but the hours with nothing recorded are now visible.
 - A manifest lists an earlier day that has archive files but no manifest as a problem, and a final manifest is refused while such a day lies between it and the previous manifest, because that day could never join the chain afterwards.
 - The docs now say that the manifest chain needs an outside record of its newest digest to detect a deleted latest day, and that the writer's sequence floor reads only the newest two days of archive files when the state directory is lost.
+- `rawseal seal`, `seal_compressor()` and `seal_pending()` reject a compression level that zstd would silently clamp, instead of recording a setting that was not used.
+- `count_lines_bytes()` counts complete blank lines in open part files. It still ignores an unfinished last line, and event readers still skip blank lines.
+- CI pins every GitHub Action to a commit, checks out without saved credentials, lints the workflows with zizmor and reports test coverage.
 
 ## 0.3.1 (2026-12-20)
 

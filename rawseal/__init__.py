@@ -40,6 +40,7 @@ from .paths import (
 from .reader import TailReader, count_lines_bytes, files_by_hour, iter_events, iter_file, iter_lines
 from .record import (
     DEFAULT_MAX_RECORD_BYTES,
+    DamagedFile,
     DamagedRecord,
     RawEvent,
     RecordTooLong,
@@ -60,6 +61,7 @@ from .sealer import (
     status_dict,
 )
 from .seq import SeqAllocator
+from .state import verify_state
 from .timeutil import DAY_MS, HOUR_MS, MINUTE_MS, MS, Clock, FakeClock
 from .writer import (
     MARKER_NAME,
@@ -72,7 +74,7 @@ from .writer import (
     write_marker,
 )
 
-__version__ = "0.3.1"
+__version__ = "0.6.0"
 
 __all__ = [
     "ALL",
@@ -80,6 +82,7 @@ __all__ = [
     "DAY_MS",
     "DEFAULT_RESTART_EVENT",
     "DEFAULT_MAX_RECORD_BYTES",
+    "DamagedFile",
     "DamagedRecord",
     "HOUR_MS",
     "MANIFEST_VERSION",
@@ -143,6 +146,7 @@ __all__ = [
     "verify_coverage",
     "verify_entries",
     "verify_files",
+    "verify_state",
     "verify_volume",
     "write_marker",
 ]

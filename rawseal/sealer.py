@@ -45,15 +45,15 @@ from .fsutil import (
     sha256_file,
     single_instance,
 )
-from .paths import CLOSED, SEAL_META, SEALED, TMP, RawFileId, list_files
+from .paths import CLOSED, SEAL_META, SEALED, TMP, RawFileId, list_files, unfinished_files
 from .record import DEFAULT_MAX_RECORD_BYTES, parse_record_line, split_record_chunk, validate_record_limit
 from .timeutil import Clock, day_start_ms
 from .zst import (
     DEFAULT_LEVEL,
     DEFAULT_WINDOW_LOG,
+    SealedReader,
     check_level,
     check_window_log,
-    decompressor,
     seal_compressor,
 )
 
@@ -183,7 +183,7 @@ def seal_file(
             zst_hasher = _HashingReader(dst)
             verify_digest = hashlib.sha256()
             verify_size = 0
-            reader = decompressor().stream_reader(zst_hasher, read_across_frames=True, closefd=False)
+            reader = SealedReader(zst_hasher, tmp)
             while True:
                 chunk = reader.read(_CHUNK)
                 if not chunk:
@@ -422,9 +422,8 @@ def seal_pending(
         return report
     lock_fh = single_instance(raw_dir / SEALER_LOCK_NAME)
     try:
-        files = list_files(raw_dir, streams=streams, states=(CLOSED, SEALED, SEAL_META, TMP))
         by_fid: dict[RawFileId, set[str]] = {}
-        for fid, path, state in files:
+        for fid, path, state in unfinished_files(raw_dir, streams=streams):
             if state == TMP:
                 try:
                     path.unlink()
@@ -555,7 +554,7 @@ def adopt_sealed(
     first_seq = first_t = last_seq = last_t = None
     with os.fdopen(fd, "rb") as fh:
         hasher = _HashingReader(fh)
-        reader = decompressor().stream_reader(hasher, read_across_frames=True, closefd=False)
+        reader = SealedReader(hasher, sealed)
         while True:
             chunk = reader.read(_CHUNK)
             if not chunk:
@@ -641,7 +640,10 @@ def oldest_pending_age_ms(
     streams: Iterable[str] | None = None,
 ) -> int | None:
     """Return the age in milliseconds of the oldest unsealed closed hour, or ``None``."""
-    pending = pending_hours(raw_dir, streams=streams)
+    return _oldest_age_ms(pending_hours(raw_dir, streams=streams), now_ms)
+
+
+def _oldest_age_ms(pending: list[RawFileId], now_ms: int) -> int | None:
     if not pending:
         return None
     fid = min(pending, key=lambda item: (item.day, item.hour))
@@ -662,14 +664,15 @@ def status_dict(
         [prev_latest if isinstance(prev_latest, int) and not isinstance(prev_latest, bool) else 0]
         + [t for t in report.last_ts if t]
     )
+    pending = pending_hours(raw_dir, streams=streams)
     return {
         "t": now_ms,
         "sealed": len(report.sealed),
         "repaired": report.repaired,
         "errors": report.errors,
         "cpu_s": round(report.cpu_s, 3),
-        "pending": len(pending_hours(raw_dir, streams=streams)),
-        "oldest_pending_age_ms": oldest_pending_age_ms(raw_dir, now_ms, streams=streams),
+        "pending": len(pending),
+        "oldest_pending_age_ms": _oldest_age_ms(pending, now_ms),
         "latest_sealed_t": latest or None,
     }
 
