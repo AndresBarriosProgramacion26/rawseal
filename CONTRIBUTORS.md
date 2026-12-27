@@ -50,3 +50,5 @@ Maintainer: [@javadzareei](https://github.com/javadzareei)
   - [#83](https://github.com/javadzareei/rawseal/pull/83) fix: skip empty-day manifests in continuity checks
 - [@KaranDev316](https://github.com/KaranDev316)
   - [#113](https://github.com/javadzareei/rawseal/pull/113) Test the limits and defaults of the volume and file checks
+- [@BlackYuriJDU](https://github.com/BlackYuriJDU)
+  - [#118](https://github.com/javadzareei/rawseal/pull/118) Open instance lock files without following symlinks, and sync the pid

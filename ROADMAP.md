@@ -1,29 +1,23 @@
 # rawseal roadmap
 
-The 0.x releases (current: `0.6.0`) focus on the single-host append-only raw event store, crash-safe writer, verify-by-decompression zstd sealer, bounded-memory readers, hash-chained daily manifests, and CLI.
+The 0.x releases (current: `0.7.0`) focus on the single-host append-only raw event store, crash-safe writer, verify-by-decompression zstd sealer, bounded-memory readers, hash-chained daily manifests, and CLI.
 
 <!-- status:start -->
 ## Current status
 
-Last reviewed: 2026-12-24. This section lists the open issues and pull requests on that date, so you can see what is known, what is being worked on and where help is welcome. The issue tracker is always more current: [open issues](https://github.com/javadzareei/rawseal/issues), [good first issues](https://github.com/javadzareei/rawseal/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22), [help wanted](https://github.com/javadzareei/rawseal/issues?q=is%3Aopen+is%3Aissue+label%3A%22help+wanted%22).
+Last reviewed: 2026-12-28. This section lists the open issues and pull requests on that date, so you can see what is known, what is being worked on and where help is welcome. The issue tracker is always more current: [open issues](https://github.com/javadzareei/rawseal/issues), [good first issues](https://github.com/javadzareei/rawseal/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22), [help wanted](https://github.com/javadzareei/rawseal/issues?q=is%3Aopen+is%3Aissue+label%3A%22help+wanted%22).
 
 ### In progress
 
 Pull requests under review or being revised:
 
-- [#91](https://github.com/javadzareei/rawseal/pull/91) Bump the github-actions group with 2 updates
+- [#108](https://github.com/javadzareei/rawseal/pull/108) Specify the store format in docs/FORMAT.md, checked against real files
 
 ### Known problems
 
 Confirmed bugs. A fix is welcome for any of them; comment on the issue first so two people do not do the same work.
 
-- [#15](https://github.com/javadzareei/rawseal/issues/15) Instance lock pid is written in place without fsync (good first issue)
-
-### Security hardening
-
-Non-sensitive hardening. To report a vulnerability, use private reporting as described in SECURITY.md, never a public issue.
-
-- [#50](https://github.com/javadzareei/rawseal/issues/50) Instance lock files follow symlinks and are truncated
+- [#112](https://github.com/javadzareei/rawseal/issues/112) sha256_file follows symlinks, and seq_hwm accepts more than plain digits
 
 ### Good first issues
 
@@ -32,7 +26,6 @@ Small, self-contained tasks with acceptance criteria, suitable for a first contr
 - [#2](https://github.com/javadzareei/rawseal/issues/2) Run the offline demo against an installed wheel
 - [#3](https://github.com/javadzareei/rawseal/issues/3) Expose configurable Zstandard frame-window limits
 - [#4](https://github.com/javadzareei/rawseal/issues/4) Test archive handoff as an unprivileged user (help wanted)
-- [#14](https://github.com/javadzareei/rawseal/issues/14) One manifest problem line per out-of-day event
 - [#22](https://github.com/javadzareei/rawseal/issues/22) rawseal status command
 
 ### Help wanted
@@ -40,8 +33,16 @@ Small, self-contained tasks with acceptance criteria, suitable for a first contr
 Larger tasks where outside help is especially welcome.
 
 - [#21](https://github.com/javadzareei/rawseal/issues/21) Use compression.zstd from the standard library on Python 3.14+
-- [#24](https://github.com/javadzareei/rawseal/issues/24) Fault-injection test harness
 - [#25](https://github.com/javadzareei/rawseal/issues/25) Configurable auto-flush policy
+- [#106](https://github.com/javadzareei/rawseal/issues/106) A small second checker, written only from the format description
+
+### Other planned improvements
+
+Accepted ideas and maintenance work that is not scheduled yet.
+
+- [#24](https://github.com/javadzareei/rawseal/issues/24) Fault-injection test harness
+- [#105](https://github.com/javadzareei/rawseal/issues/105) Describe the store format, so that other programs can read and check it (documentation)
+- [#117](https://github.com/javadzareei/rawseal/issues/117) Volume check per instrument: one silent contract in a full file goes unnoticed
 
 <!-- status:end -->
 

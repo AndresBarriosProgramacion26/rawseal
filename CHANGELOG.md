@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.7.0 (2026-12-28)
+
+`rawseal verify` can compare a store with digests that you saved outside it, and a plain restart no longer makes a day incomplete. The archive format is the same as in 0.6.0. One thing to know: the store has a new file, `raw/.restart_skips.json`; keep it when you copy a store.
+
+- Security: `rawseal verify --anchors FILE` compares the manifests with digests that you saved outside the store, and finds a store that was changed and then rebuilt as a whole. On the days that a saved digest covers, files that no manifest lists are errors too, with or without `--strict`. Without it, `verify --strict` passes such a store. README, SECURITY.md and the design notes said more about the manifest chain than it can show; they now say what it covers and how to save the digests. In Python: `parse_anchors()` and `verify_anchors()`. The archive format and the result of `verify` without the option are the same.
+- Security: taking an instance lock no longer follows a symlink at the lock path. The lock is refused and the link's target stays as it is; before, the target was emptied and overwritten with the process ID. The process ID in a lock file is also synced to disk ([#50](https://github.com/javadzareei/rawseal/issues/50) and [#15](https://github.com/javadzareei/rawseal/issues/15), by [@BlackYuriJDU](https://github.com/BlackYuriJDU)).
+- A writer that starts again without a restart event no longer makes the day incomplete: the numbers that the previous writer reserved and never confirmed are listed as `restart_skips` instead of `missing_seq`. Still append the restart event, because only it tells a manifest when the writer started again.
+- A stored record that is longer than `max_record_bytes` no longer stops `RawWriter` from starting. A longer record past the last confirmed flush is cut like a damaged one, with every line after it.
+- `rawseal manifest` reports events outside the UTC day in one problem line per file, with their count and the first and last `seq`, instead of one line per event ([#14](https://github.com/javadzareei/rawseal/issues/14), by [@mdabydeen](https://github.com/mdabydeen)).
+
 ## 0.6.0 (2026-12-24)
 
 Damage that earlier versions passed over in silence is now reported, and starting a writer on a long history is fast. The archive format and the keys of `verify --json` are the same as in 0.5.0. Four things can behave differently after the upgrade:
