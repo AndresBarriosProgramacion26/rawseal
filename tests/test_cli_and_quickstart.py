@@ -452,6 +452,33 @@ def test_lock_file_is_reused_and_rewritten_with_the_current_pid(tmp_path: Path) 
         assert lock.read_text(encoding="utf-8") == f"{os.getpid()}\n"
 
 
+def test_new_lock_file_mode_follows_the_umask(tmp_path: Path) -> None:
+    """A group-writable umask still gives a lock that another account in the group can take."""
+    lock = tmp_path / "raw" / SEALER_LOCK_NAME
+    old = os.umask(0o002)
+    try:
+        with single_instance(lock):
+            assert stat.S_IMODE(lock.stat().st_mode) == 0o664
+    finally:
+        os.umask(old)
+
+
+def test_seal_does_not_report_a_mid_run_error_as_a_lock_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An OSError after the lock is held is not turned into a report that says nothing was sealed."""
+    import rawseal.cli as cli
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk error")
+
+    monkeypatch.setattr(cli, "seal_pending", fail)
+    assert cli_main(["seal", "--store", str(tmp_path), "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "disk error" in captured.err
+
+
 def test_lock_pid_is_synced_to_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The pid written into a lock file is fsynced, not only flushed (#15)."""
     import rawseal.fsutil as fsutil
