@@ -138,10 +138,15 @@ def read_json_dict(path: Path) -> dict[str, Any]:
 
 
 def sha256_file(path: Path) -> tuple[str, int]:
-    """Return ``(hex_digest, byte_size)`` for ``path`` using bounded chunked reads."""
+    """Return ``(hex_digest, byte_size)`` for ``path`` using bounded chunked reads.
+
+    Like the other store reads, ``path`` is opened without following a final symlink and
+    must be a regular file; anything else raises ``OSError``.
+    """
     digest = hashlib.sha256()
     total = 0
-    with open(path, "rb") as fh:
+    fd, _st = open_regular(Path(path), os.O_RDONLY)
+    with os.fdopen(fd, "rb") as fh:
         while True:
             chunk = fh.read(_CHUNK)
             if not chunk:
