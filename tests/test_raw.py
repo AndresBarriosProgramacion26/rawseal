@@ -764,6 +764,14 @@ def test_sha256_file_refuses_symlinks(tmp_path: Path) -> None:
     assert sha256_file(target)[1] == len(b"sealed bytes")
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
+def test_sha256_file_refuses_fifo_without_blocking(tmp_path: Path) -> None:
+    fifo = tmp_path / "pipe.zst"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError, match="not a regular file"):
+        sha256_file(fifo)
+
+
 def test_second_writer_on_the_same_raw_dir_is_refused_with_another_state_dir(
     tmp_path: Path, clock: FakeClock
 ) -> None:
