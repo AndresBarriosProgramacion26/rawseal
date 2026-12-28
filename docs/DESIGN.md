@@ -6,7 +6,7 @@ This document describes the architecture, durability invariants, and failure-rec
 
 1. **Zero-daemon local durability**: write raw event feeds directly to the POSIX filesystem with no broker or database required.
 2. **Exact deterministic replay**: merge any subset of streams and partition keys in exact global receive order across live (`.jsonl.part`), closed (`.jsonl`), and sealed (`.jsonl.zst`) files.
-3. **Tamper-evident immutability**: seal closed hours once, verify compressed output by full decompression before deleting uncompressed originals, and chain daily manifests by SHA-256.
+3. **Tamper evidence, with a digest kept outside the store**: seal closed hours once, verify compressed output by full decompression before deleting uncompressed originals, and chain daily manifests by SHA-256.
 4. **Bounded memory**: stream both writing, sealing, verification, batch reading, and live tailing in fixed-size chunks, even when individual events exceed 1 MiB.
 
 ## Core invariants
@@ -137,11 +137,23 @@ A provisional manifest has a separate filename and does not fence the day. Each 
 build replaces the earlier snapshot and its digest, so it can be rebuilt as the day grows.
 Verification reports checksum integrity and inventory completeness separately.
 
-The chain proves that no manifest before the newest one was changed or removed. It cannot show
-that the newest manifest itself was removed, because the remaining chain is still valid. To detect
-that, keep the newest digest (`manifests/{DAY}.json.sha256`) somewhere outside the store each day,
-for example in a commit, a log on another host or a timestamping service, and compare it with
-`rawseal manifest --list` and `rawseal verify`.
+The chain has no key and no fixed point outside the store. It shows that a manifest was changed or
+removed while the later ones stayed. It cannot show that the newest manifest was removed, or that
+somebody changed a sealed file and built every manifest from that day on again: the result is a valid
+chain. The fixed point is a digest (`manifests/{DAY}.json.sha256`) that is kept somewhere the recording
+account cannot write, for example in a commit on another host, a log or a timestamping service.
+`verify_anchors()` and `rawseal verify --anchors FILE` compare the manifests with such copies. Because each
+manifest holds the digest of the one before it, one matching digest fixes its day and all earlier manifests.
+On those days a file that no manifest lists could be served in place of a sealed one, so `verify --anchors`
+reports it as an error, and so it does a day with files between two manifests that has none itself.
+`anchored_through` in the JSON result names the last covered day, and only when nothing of this fails.
+`days_not_anchored` lists the days with a manifest or files that are not covered: the later ones, and those
+from before the first manifest. They are not an error, since the newest day is often not saved
+yet. Every manifest is read once for the chain and the saved digests; when it is opened again for its file
+list, it must still have the same digest. A saved digest without its manifest is an error, so a removed day is found as well. Every saved line is
+compared, not only the newest: a job that kept just one digest and replaced it each day would save the
+digest of a rebuilt chain as the new fixed point. rawseal writes no copy itself: a place
+that the recording account can write to would give false confidence.
 
 The writer's sequence floor comes from `state/seq_hwm`, `state/flushed.json` and the archive files.
 Of the archive files, only leftover `.part` files and the newest two days of closed and sealed
